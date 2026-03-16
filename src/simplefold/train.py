@@ -96,4 +96,5 @@ def submit_run(cfg):
 
 
 if __name__ == "__main__":
+    torch.set_float32_matmul_precision('medium')
     submit_run()

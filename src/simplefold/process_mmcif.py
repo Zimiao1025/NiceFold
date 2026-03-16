@@ -54,11 +54,23 @@ class Resource:
     """A shared resource for processing."""
 
     def __init__(self, host: str, port: int) -> None:
-        """Initialize the redis database."""
-        self._redis = Redis(host=host, port=port)
+        """Initialize the redis database configuration."""
+        self.host = host
+        self.port = port
+        # 不要在 __init__ 中实例化 Redis，以避免多进程 fork 死锁
+        self._redis_client = None
+
+    @property
+    def _redis(self) -> Redis:
+        """Lazy initialization of the Redis client."""
+        # 真正需要读取数据时，当前子进程才会创建属于自己的 Redis 连接池
+        if getattr(self, "_redis_client", None) is None:
+            self._redis_client = Redis(host=self.host, port=self.port)
+        return self._redis_client
 
     def get(self, key: str) -> Any:
         """Get an item from the Redis database."""
+        # 这里会调用 @property _redis
         value = self._redis.get(key)
         if value is not None:
             value = pickle.loads(value)

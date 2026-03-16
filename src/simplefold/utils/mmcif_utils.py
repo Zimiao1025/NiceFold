@@ -870,18 +870,24 @@ def parse_mmcif(
     # Load structure object
     structure = gemmi.make_structure_from_block(block)
 
-    # Clean up the structure
+    # 1. 必须先合并链片段，确保 subchain 结构完整
     structure.merge_chain_parts()
+
+    # 2. 在删除任何内容（如水分子）之前，先生成组装体
+    if use_assembly and structure.assemblies:
+        try:
+            how = gemmi.HowToNameCopiedChain.AddNumber
+            assembly_name = structure.assemblies[0].name
+            structure.transform_to_assembly(assembly_name, how=how)
+        except RuntimeError as e:
+            # 如果原始CIF文件中的组装指令本身有问题，则捕获异常并退回使用不对称单元
+            print(f"Warning: Assembly generation failed for {path} ({e}). Using asymmetric unit.")
+
+    # 3. 组装完成后，再进行水分子、氢原子和空链的清理操作
     structure.remove_waters()
     structure.remove_hydrogens()
     structure.remove_alternative_conformations()
     structure.remove_empty_chains()
-
-    # Expand assembly 1
-    if use_assembly and structure.assemblies:
-        how = gemmi.HowToNameCopiedChain.AddNumber
-        assembly_name = structure.assemblies[0].name
-        structure.transform_to_assembly(assembly_name, how=how)
 
     # Create mapping from chain, residue to subchains
     # since a Connection uses the chains and not subchins

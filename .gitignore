@@ -1,4 +1,14 @@
 *__pycache__/
 *.DS_Store
 *.egg-info
+*.log
+*.rdb
+*.pkl
+*.csv
+*.json
+*.txt
+*.gz
 artifacts/
+data/
+data_mmcif/
+redis-stable/

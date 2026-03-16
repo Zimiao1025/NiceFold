@@ -80,6 +80,11 @@ def print_config_tree(
     rich.print(tree)
 
     # save config tree to file
+    # [hongliang start]
+    output_path = Path(cfg.paths.output_dir)
+    output_path.mkdir(parents=True, exist_ok=True)
+    # [hongliang end]
+
     if save_to_file:
         with open(Path(cfg.paths.output_dir, "config_tree.log"), "w") as file:
             rich.print(tree, file=file)
