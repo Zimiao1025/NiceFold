@@ -87,6 +87,7 @@ class SimpleFold(pl.LightningModule):
         lddt_weight_schedule=False,
         plddt_training=False,
         sample_dir='artifacts/',
+        fm_type = "pv_mse_v",
     ):
         super().__init__()
         self.save_hyperparameters(logger=False)
@@ -115,7 +116,7 @@ class SimpleFold(pl.LightningModule):
 
         self.aa_bolt_link = aa_bolt_link
         self.nval_steps = 0
-
+        self.fm_type = fm_type
         try:
             self.t_eps = self.sampler.t_eps
         except AttributeError:
@@ -376,7 +377,7 @@ class SimpleFold(pl.LightningModule):
 
         return plddt_loss
 
-    def flow_matching_train_step(self, batch, batch_idx):
+    def flow_matching_train_step_pv_lv(self, batch, batch_idx):
         batch = self.processor.preprocess_training(
             batch,
             esm_model=self.esm_model,
@@ -493,11 +494,255 @@ class SimpleFold(pl.LightningModule):
         self.world_size = self.trainer.world_size
         return loss
 
+    # Predict v + x_loss
+    def flow_matching_train_step_pv_lx(self, batch, batch_idx):
+        batch = self.processor.preprocess_training(
+            batch,
+            esm_model=self.esm_model,
+            esm_dict=self.esm_dict,
+            af2_to_esm=self.af2_to_esm,
+        )
+
+        # timestep resampling
+        t_size = batch['coords'].shape[0]
+        t = 0.98 * logit_normal_sample(n=t_size, m=0.8, s=1.7) + 0.02 * torch.rand(t_size)
+        t = t.to(self.device)
+        t = t * (1 - 2 * self.t_eps) + self.t_eps
+
+        noise = torch.randn_like(batch['coords']).to(self.device)
+
+        _, y_t,_ = self.path.interpolant(t, noise, batch["coords"])
+        out_dict = self.model(y_t, t, batch)
+
+        v_t_pred = out_dict['predict_velocity']
+        predict = y_t + v_t_pred * (1.0 - t[:, None, None])
+
+        resolved_atom_mask = batch["atom_resolved_mask"].float()
+        align_weights = y_t.new_ones(y_t.shape[:2])
+
+        if self.use_rigid_align:
+            with torch.no_grad(), torch.autocast("cuda", enabled=False):
+                coords = batch["coords"].detach().float()
+                denoised_coords = predict.detach().float()
+                coords_aligned = weighted_rigid_align(
+                    coords,
+                    denoised_coords.detach().float(),
+                    align_weights.detach().float(),
+                    mask=resolved_atom_mask.detach().float(),
+                )
+            target = coords_aligned
+        else:
+            target = batch["coords"].detach().float()
+
+        loss = F.mse_loss(predict, target, reduction='none')
+
+        loss_mask = resolved_atom_mask * align_weights
+        loss = self.loss_masking(loss, loss_mask)
+        loss = loss.mean()
+
+        self.log(
+            "loss/mse",
+            loss.item(),
+            on_epoch=True,
+            logger=True,
+            prog_bar=True,
+            rank_zero_only=True,
+        )
+
+        if self.use_smooth_lddt_loss:
+            # one-step Euler to get denoised coordinates
+            denoised_coords = y_t + \
+                out_dict['predict_velocity'] * (1.0 - t[:, None, None])
+
+            # rescale coordinates to angstroms
+            # denoised_coords = center_of_mass_norm(denoised_coords, batch['atom_pad_mask'])
+            # true_coords = center_of_mass_norm(batch['coords'], batch['atom_pad_mask'])
+            denoised_coords = center_random_augmentation(
+                denoised_coords,
+                batch['atom_pad_mask'],
+                augmentation=False,
+                centering=True,
+            )
+            true_coords = center_random_augmentation(
+                batch['coords'],
+                batch['atom_pad_mask'],
+                augmentation=False,
+                centering=True,
+            )
+            denoised_coords = denoised_coords * self.processor.scale
+            true_coords = true_coords * self.processor.scale
+
+            smooth_lddt_loss = self.smooth_lddt_loss(
+                denoised_coords,
+                true_coords,
+                resolved_atom_mask,
+                t,
+            )
+            loss += smooth_lddt_loss
+
+            self.log(
+                "loss/smooth_lddt",
+                smooth_lddt_loss.item(),
+                on_epoch=True,
+                logger=True,
+                prog_bar=True,
+                rank_zero_only=True,
+            )
+
+        self.log(
+            "loss/loss",
+            loss.item(),
+            on_epoch=True,
+            logger=True,
+            prog_bar=True,
+            rank_zero_only=True,
+        )
+
+        self.log(
+            "trainer/global_step",
+            self.global_step,
+            on_epoch=False,
+            logger=True,
+            prog_bar=False,
+            rank_zero_only=True,
+        )
+
+        self.global_training_step = self.trainer.global_step
+        self.epoch = self.trainer.current_epoch
+        self.world_size = self.trainer.world_size
+        return loss
+    
+
+    # Predict v + noise_loss
+    def flow_matching_train_step_pv_ln(self, batch, batch_idx):
+        batch = self.processor.preprocess_training(
+            batch,
+            esm_model=self.esm_model,
+            esm_dict=self.esm_dict,
+            af2_to_esm=self.af2_to_esm,
+        )
+
+        # timestep resampling
+        t_size = batch['coords'].shape[0]
+        t = 0.98 * logit_normal_sample(n=t_size, m=0.8, s=1.7) + 0.02 * torch.rand(t_size)
+        t = t.to(self.device)
+        t = t * (1 - 2 * self.t_eps) + self.t_eps
+
+        noise = torch.randn_like(batch['coords']).to(self.device)
+        _, y_t, _ = self.path.interpolant(t, noise, batch["coords"])
+
+        out_dict = self.model(y_t, t, batch)
+        predict = y_t - out_dict['predict_velocity'] * t[:, None, None]
+
+        resolved_atom_mask = batch["atom_resolved_mask"].float()
+        align_weights = y_t.new_ones(y_t.shape[:2])
+
+        if self.use_rigid_align:
+            with torch.no_grad(), torch.autocast("cuda", enabled=False):
+                noise = noise.detach().float()
+                coords = batch["coords"].detach().float()
+                denoised_coords = y_t + out_dict['predict_velocity'] * (1 - t[:, None, None])
+                denoised_coords = denoised_coords.detach().float()
+                coords_aligned = weighted_rigid_align(
+                    coords,
+                    denoised_coords.detach().float(),
+                    align_weights.detach().float(),
+                    mask=resolved_atom_mask.detach().float(),
+                )
+                _, _, v_t_aligned = self.path.interpolant(t, noise, coords_aligned)
+                noise_aligned = y_t - v_t_aligned * t[:, None, None]
+            target = noise_aligned
+        else:
+            target = noise.detach().float()
+
+        loss = F.mse_loss(predict, target, reduction='none')
+
+        loss_mask = resolved_atom_mask * align_weights
+        loss = self.loss_masking(loss, loss_mask)
+        loss = loss.mean()
+
+        self.log(
+            "loss/mse",
+            loss.item(),
+            on_epoch=True,
+            logger=True,
+            prog_bar=True,
+            rank_zero_only=True,
+        )
+
+        if self.use_smooth_lddt_loss:
+            # one-step Euler to get denoised coordinates
+            denoised_coords = y_t + \
+                out_dict['predict_velocity'] * (1.0 - t[:, None, None])
+
+            # rescale coordinates to angstroms
+            # denoised_coords = center_of_mass_norm(denoised_coords, batch['atom_pad_mask'])
+            # true_coords = center_of_mass_norm(batch['coords'], batch['atom_pad_mask'])
+            denoised_coords = center_random_augmentation(
+                denoised_coords,
+                batch['atom_pad_mask'],
+                augmentation=False,
+                centering=True,
+            )
+            true_coords = center_random_augmentation(
+                batch['coords'],
+                batch['atom_pad_mask'],
+                augmentation=False,
+                centering=True,
+            )
+            denoised_coords = denoised_coords * self.processor.scale
+            true_coords = true_coords * self.processor.scale
+
+            smooth_lddt_loss = self.smooth_lddt_loss(
+                denoised_coords,
+                true_coords,
+                resolved_atom_mask,
+                t,
+            )
+            loss += smooth_lddt_loss
+
+            self.log(
+                "loss/smooth_lddt",
+                smooth_lddt_loss.item(),
+                on_epoch=True,
+                logger=True,
+                prog_bar=True,
+                rank_zero_only=True,
+            )
+
+        self.log(
+            "loss/loss",
+            loss.item(),
+            on_epoch=True,
+            logger=True,
+            prog_bar=True,
+            rank_zero_only=True,
+        )
+
+        self.log(
+            "trainer/global_step",
+            self.global_step,
+            on_epoch=False,
+            logger=True,
+            prog_bar=False,
+            rank_zero_only=True,
+        )
+
+        self.global_training_step = self.trainer.global_step
+        self.epoch = self.trainer.current_epoch
+        self.world_size = self.trainer.world_size
+        return loss
+
     def training_step(self, batch, batch_idx):
         if self.plddt_training:
             return self.plddt_train_step(batch, batch_idx)
         else:
-            return self.flow_matching_train_step(batch, batch_idx)
+            if self.fm_type == "pv_lv":
+                return self.flow_matching_train_step_pv_lv(batch, batch_idx)
+            if self.fm_type == "pv_lx":
+                return self.flow_matching_train_step_pv_lx(batch, batch_idx)
+            if self.fm_type == "pv_ln":
+                return self.flow_matching_train_step_pv_ln(batch, batch_idx)
 
     @torch.no_grad()
     def validation_step(self, batch, batch_idx):
